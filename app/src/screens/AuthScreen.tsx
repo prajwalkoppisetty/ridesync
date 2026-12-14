@@ -95,7 +95,7 @@ export function AuthScreen({
           </Text>
           {showServer && (
             <Panel style={{ width: '100%', marginTop: 8 }}>
-              <Field label="RideSync server URL" value={serverInput} onChangeText={setServerInput} placeholder="http://127.0.0.1:8000" keyboardType="url" autoCapitalize="none" />
+              <Field label="RideSync server URL" value={serverInput} onChangeText={setServerInput} placeholder="https://ridesync-api-xq1v.onrender.com" keyboardType="url" autoCapitalize="none" />
               <Text style={{ color: colors.muted, fontSize: 12, lineHeight: 18, marginTop: 10 }}>For an Android emulator, use 10.0.2.2:8000 or connect your phone with adb reverse.</Text>
             </Panel>
           )}

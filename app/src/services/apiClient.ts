@@ -1,7 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const SERVER_URL_KEY = 'ridesync.serverUrl';
-let serverBaseUrl = 'http://127.0.0.1:8000';
+let serverBaseUrl = 'https://ridesync-api-xq1v.onrender.com';
 
 export async function restoreServerUrl(): Promise<string> {
   const stored = await AsyncStorage.getItem(SERVER_URL_KEY);

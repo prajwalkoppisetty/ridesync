@@ -107,7 +107,7 @@ export function SettingsScreen({
         <Panel style={{ marginBottom: 14 }}>
           <Eyebrow>SERVER CONNECTION</Eyebrow>
           <Text style={{ color: colors.ink, fontSize: 18, fontWeight: '800', marginBottom: 14 }}>RideSync server</Text>
-          <Field label="Base URL" value={serverInput} onChangeText={setServerInput} placeholder="http://127.0.0.1:8000" keyboardType="url" autoCapitalize="none" />
+          <Field label="Base URL" value={serverInput} onChangeText={setServerInput} placeholder="https://ridesync-api-xq1v.onrender.com" keyboardType="url" autoCapitalize="none" />
           <View style={{ marginTop: 13 }}><AppButton label="Save server address" variant="secondary" compact onPress={saveServerUrl} loading={saving} /></View>
           <Text style={{ color: colors.muted, fontSize: 12, lineHeight: 18, marginTop: 12 }}>For Android Emulator use http://10.0.2.2:8000, or use adb reverse with http://127.0.0.1:8000.</Text>
           {notice ? <Text style={{ color: colors.sage, fontSize: 12, marginTop: 12 }}>{notice}</Text> : null}

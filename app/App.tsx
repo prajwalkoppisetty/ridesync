@@ -27,7 +27,7 @@ export default function App() {
   const [token, setToken] = useState('');
   const [user, setUser] = useState<RideUser | null>(null);
   const [roomSnapshot, setRoomSnapshot] = useState<RoomSnapshot | null>(null);
-  const [serverUrl, setServerUrl] = useState('http://127.0.0.1:8000');
+  const [serverUrl, setServerUrl] = useState('https://ridesync-api-xq1v.onrender.com');
   const [preferences, setPreferences] = useState<RidePreferences>(DEFAULT_PREFERENCES);
   const [restoring, setRestoring] = useState(true);
 
