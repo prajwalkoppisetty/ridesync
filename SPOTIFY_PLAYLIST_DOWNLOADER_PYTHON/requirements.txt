@@ -1,0 +1,8 @@
+streamlit
+spotdl
+yt-dlp
+fastapi
+uvicorn[standard]
+pydantic
+python-multipart
+websockets
