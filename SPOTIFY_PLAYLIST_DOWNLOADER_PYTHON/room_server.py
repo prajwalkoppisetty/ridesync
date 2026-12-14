@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 
@@ -41,6 +41,17 @@ USERNAME_RE = re.compile(r"^[a-zA-Z0-9_]{3,24}$")
 YT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{11}$")
 ROOM_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 DJ_RECLAIM_DELAY_SECONDS = 15
+UPLOAD_AUDIO_EXTENSIONS = {".mp3", ".m4a", ".aac", ".wav", ".ogg", ".opus", ".flac"}
+UPLOAD_MEDIA_TYPES = {
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".flac": "audio/flac",
+}
+MAX_UPLOAD_TRACK_BYTES = 100 * 1024 * 1024
 
 DEFAULT_DB_PATH = os.path.join(tempfile.gettempdir(), "ridesync-room", "ridesync.db")
 CHANNEL_MEDIA_ROOT = os.path.join(tempfile.gettempdir(), "ridesync-channel-media")
@@ -598,12 +609,23 @@ def _clean_source_url(raw_url: str) -> str:
     return cleaned
 
 
-def _read_mp3_duration_ms(file_path: str) -> int:
+def _read_audio_duration_ms(file_path: str) -> int:
+    try:
+        from mutagen import File as MutagenFile
+        audio = MutagenFile(file_path)
+        if audio is not None and getattr(audio, "info", None) is not None and getattr(audio.info, "length", None):
+            return max(0, int(audio.info.length * 1000))
+    except Exception:
+        pass
     try:
         from mutagen.mp3 import MP3
         return max(0, int(MP3(file_path).info.length * 1000))
     except Exception:
         return 0
+
+
+def _read_mp3_duration_ms(file_path: str) -> int:
+    return _read_audio_duration_ms(file_path)
 
 
 def _store_manifest_and_reset_playback(
@@ -758,7 +780,11 @@ async def _prepare_channel_playlist(
             shutil.rmtree(version_dir, ignore_errors=True)
             await ws_manager.broadcast(
                 code,
-                {"type": "ERROR", "code": 502, "detail": "Could not download any tracks from that link."},
+                {
+                    "type": "ERROR",
+                    "code": 502,
+                    "detail": "Could not download tracks from that link (cloud servers are often blocked by YouTube bot checks). Use 'Upload songs from phone' or run the backend on your PC.",
+                },
             )
             return
 
@@ -839,6 +865,139 @@ async def sync_channel_playlist(
     return {"status": "preparing", "total": len(items), "playlist_name": playlist_name}
 
 
+@channel_router.post("/{code}/upload-tracks", status_code=201)
+async def upload_channel_tracks(
+    code: str,
+    files: List[UploadFile] = File(...),
+    playlist_name: str = Form(default="Phone Playlist"),
+    titles_json: Optional[str] = Form(default=None),
+    user: Dict[str, str] = Depends(get_current_user),
+):
+    normalized = code.strip().upper()
+    if not files:
+        raise HTTPException(status_code=400, detail="Choose at least one audio file.")
+    if len(files) > 50:
+        raise HTTPException(status_code=422, detail="Upload up to 50 tracks at a time.")
+
+    with get_db() as conn:
+        ch = conn.execute(
+            "SELECT admin_id, manifest_version, is_active FROM channels WHERE code = ?",
+            (normalized,),
+        ).fetchone()
+        if not ch or not ch["is_active"]:
+            raise HTTPException(status_code=404, detail="Channel not found or has ended.")
+        if ch["admin_id"] != user["id"]:
+            raise HTTPException(status_code=403, detail="Only the channel admin can upload tracks.")
+
+    custom_titles: List[str] = []
+    if titles_json:
+        try:
+            parsed = json.loads(titles_json)
+            if isinstance(parsed, list):
+                custom_titles = [str(item).strip() for item in parsed]
+        except Exception:
+            custom_titles = []
+
+    clean_playlist = playlist_name.strip() or "Phone Playlist"
+    upload_id = uuid.uuid4().hex[:8]
+    channel_dir = os.path.join(CHANNEL_MEDIA_ROOT, normalized)
+    staging_dir = os.path.join(channel_dir, f".upload_{upload_id}")
+    os.makedirs(staging_dir, exist_ok=True)
+    staged_items: List[Tuple[int, str, str, str, int]] = []
+
+    try:
+        for idx, upload in enumerate(files, 1):
+            raw_name = Path(upload.filename or "").name
+            ext = Path(raw_name).suffix.lower()
+            if ext not in UPLOAD_AUDIO_EXTENSIONS:
+                raise HTTPException(
+                    status_code=415,
+                    detail=f"Unsupported audio file '{raw_name or 'unnamed'}'. Use MP3, M4A, AAC, WAV, OGG, OPUS, or FLAC.",
+                )
+            dest_name = f"{idx}{ext}"
+            staged_path = os.path.join(staging_dir, dest_name)
+            size = 0
+            try:
+                with open(staged_path, "wb") as out:
+                    while chunk := await upload.read(1024 * 1024):
+                        size += len(chunk)
+                        if size > MAX_UPLOAD_TRACK_BYTES:
+                            raise HTTPException(
+                                status_code=413,
+                                detail=f"'{raw_name or dest_name}' exceeds the 100 MB per-track limit.",
+                            )
+                        out.write(chunk)
+                if size == 0:
+                    raise HTTPException(status_code=400, detail=f"'{raw_name or dest_name}' is empty.")
+            finally:
+                await upload.close()
+
+            title = custom_titles[idx - 1] if idx - 1 < len(custom_titles) and custom_titles[idx - 1] else Path(raw_name).stem or f"Track {idx}"
+            staged_items.append((idx, title, dest_name, staged_path, size))
+
+        _cancel_channel_sync_task(normalized)
+
+        with get_db() as conn:
+            ch = conn.execute(
+                "SELECT admin_id, manifest_version, is_active FROM channels WHERE code = ?",
+                (normalized,),
+            ).fetchone()
+            if not ch or not ch["is_active"]:
+                raise HTTPException(status_code=404, detail="Channel not found or has ended.")
+            if ch["admin_id"] != user["id"]:
+                raise HTTPException(status_code=403, detail="Only the channel admin can upload tracks.")
+            old_version = ch["manifest_version"]
+            new_version = old_version + 1
+
+        version_dir = os.path.join(channel_dir, f"v{new_version}")
+        os.makedirs(version_dir, exist_ok=True)
+
+        tracks_data: List[Dict[str, Any]] = []
+        for idx, title, dest_name, staged_path, size in staged_items:
+            final_path = os.path.join(version_dir, dest_name)
+            shutil.move(staged_path, final_path)
+            duration_ms = _read_audio_duration_ms(final_path)
+            tracks_data.append(
+                {
+                    "index": idx,
+                    "title": title,
+                    "yt_id": "",
+                    "duration_ms": duration_ms,
+                    "filename": dest_name,
+                    "size": size,
+                    "download_url": f"/api/channels/{normalized}/tracks/{idx}?v={new_version}",
+                }
+            )
+
+        now_ms = _now_ms()
+        with get_db() as conn:
+            ch = conn.execute("SELECT is_active FROM channels WHERE code = ?", (normalized,)).fetchone()
+            if not ch or not ch["is_active"]:
+                shutil.rmtree(version_dir, ignore_errors=True)
+                raise HTTPException(status_code=404, detail="Channel not found or has ended.")
+            _store_manifest_and_reset_playback(
+                conn, normalized, new_version, "device://upload", clean_playlist, tracks_data, now_ms
+            )
+
+        if old_version > 0:
+            shutil.rmtree(os.path.join(channel_dir, f"v{old_version}"), ignore_errors=True)
+
+        manifest_payload = {
+            "version": new_version,
+            "source_url": "device://upload",
+            "playlist_name": clean_playlist,
+            "tracks": tracks_data,
+            "updated_at_ms": now_ms,
+        }
+        await ws_manager.broadcast(
+            normalized,
+            {"type": "MANIFEST_PUBLISHED", "manifest": manifest_payload},
+        )
+        return {"manifest": manifest_payload}
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+
 @channel_router.get("/{code}/tracks/{track_index}")
 def download_channel_track(
     code: str,
@@ -874,7 +1033,8 @@ def download_channel_track(
         if stem == str(track_index):
             full_path = os.path.join(version_dir, fname)
             if os.path.isfile(full_path):
-                return FileResponse(path=full_path, filename=fname, media_type="audio/mpeg")
+                media_type = UPLOAD_MEDIA_TYPES.get(Path(fname).suffix.lower(), "application/octet-stream")
+                return FileResponse(path=full_path, filename=fname, media_type=media_type)
 
     raise HTTPException(status_code=404, detail=f"Track #{track_index} was not found.")
 

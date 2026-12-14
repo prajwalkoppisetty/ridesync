@@ -85,3 +85,31 @@ export async function notifyTrackCached(channelCode: string, trackIndex: number)
   if (!(await getTrackFilePath(channelCode, trackIndex))) return;
   listeners.forEach(listener => listener(channelCode, trackIndex));
 }
+
+/** Seed a track directly from a local picked file so the uploading admin avoids re-downloading. */
+export async function seedTrackFromLocalFile(
+  channelCode: string,
+  trackIndex: number,
+  sourcePath: string,
+  targetFilename?: string,
+): Promise<string> {
+  if (!Number.isSafeInteger(trackIndex) || trackIndex < 1) {
+    throw new Error('Invalid track index.');
+  }
+  const cleanSource = sourcePath.replace(/^file:\/\//i, '');
+  const dir = await ensureChannelDir(channelCode);
+  const extMatch = /\.[a-zA-Z0-9]+$/.exec(targetFilename || cleanSource);
+  const ext = extMatch ? extMatch[0].toLowerCase() : '.mp3';
+  const destPath = `${dir}/${trackIndex}${ext}`;
+
+  const existing = await getTrackEntries(channelCode);
+  await Promise.all(
+    existing
+      .filter(entry => trackIndexFromName(entry.name) === trackIndex && entry.isFile())
+      .map(entry => RNFS.unlink(`${dir}/${entry.name}`).catch(() => undefined)),
+  );
+
+  await RNFS.copyFile(cleanSource, destPath);
+  await notifyTrackCached(channelCode, trackIndex);
+  return destPath;
+}

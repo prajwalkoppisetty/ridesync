@@ -6,9 +6,16 @@ jest.mock('@dr.pogodin/react-native-fs', () => ({
   mkdir: jest.fn(async () => undefined),
   readDir: jest.fn(async (path: string) => mockFsState.entries.filter(entry => entry.parent === path).map(({ parent, ...entry }) => entry)),
   unlink: jest.fn(async (path: string) => { mockFsState.paths.delete(path); }),
+  copyFile: jest.fn(async (_src: string, dest: string) => {
+    mockFsState.paths.set(dest, 100);
+    const parent = dest.slice(0, dest.lastIndexOf('/'));
+    const name = dest.slice(dest.lastIndexOf('/') + 1);
+    mockFsState.entries.push({ name, path: dest, size: 100, parent, isFile: () => true, isDirectory: () => false });
+  }),
 }));
 
-import { clearAllCache, getChannelDir, getSyncedIndices, getTotalCacheBytes, getTrackFilePath, notifyTrackCached, onTrackCached } from '../src/services/cacheManager';
+import { clearAllCache, getChannelDir, getSyncedIndices, getTotalCacheBytes, getTrackFilePath, notifyTrackCached, onTrackCached, seedTrackFromLocalFile } from '../src/services/cacheManager';
+import { cleanTrackTitle, formatFileSize } from '../src/services/audioPicker';
 
 beforeEach(() => { mockFsState.entries = []; mockFsState.paths.clear(); });
 
@@ -37,4 +44,15 @@ test('counts nested cache bytes and notifies subscribers only for a cached file'
   expect(await getTotalCacheBytes()).toBe(42);
   unsubscribe();
   await clearAllCache();
+});
+
+test('seeds local uploaded tracks directly into cache and formats titles/sizes cleanly', async () => {
+  const listener = jest.fn();
+  const unsub = onTrackCached(listener);
+  const dest = await seedTrackFromLocalFile('RD7X2K', 1, 'file:///cache/picked.m4a', '1.m4a');
+  expect(dest).toBe('/docs/channels/RD7X2K/1.m4a');
+  expect(listener).toHaveBeenCalledWith('RD7X2K', 1);
+  expect(cleanTrackTitle('01 - Highway Anthem.mp3')).toBe('Highway Anthem');
+  expect(formatFileSize(2 * 1024 * 1024)).toBe('2.0 MB');
+  unsub();
 });

@@ -3,8 +3,9 @@ import { Alert, Linking, Pressable, ScrollView, Text, View } from 'react-native'
 import { apiRequest } from '../services/apiClient';
 import { connectToChannel, type SocketHandle } from '../services/socketSync';
 import { createPlayerSync } from '../services/playerSync';
-import { clearChannelCache, getSyncedIndices } from '../services/cacheManager';
+import { clearChannelCache, getSyncedIndices, seedTrackFromLocalFile } from '../services/cacheManager';
 import { startOfflineManifestSync, type OfflineSyncHandle, type OfflineSyncProgress } from '../services/offlineSync';
+import { cleanTrackTitle, cleanupPickedDeviceAudio, formatFileSize, pickAudioFilesFromDevice, type PickedAudioFile } from '../services/audioPicker';
 import { AudioPlayerCard } from '../components/AudioPlayerCard';
 import type { ChannelMember, Manifest, PlaybackState, RideUser, RoomEvent, RoomSnapshot, SpotifyExtractResponse, SpotifyTrackPreview } from '../types/protocol';
 import type { RidePreferences } from './SettingsScreen';
@@ -37,6 +38,10 @@ export function RoomScreen({
   const [selectedIndices, setSelectedIndices] = useState<Set<number>>(new Set());
   const [fetchBusy, setFetchBusy] = useState(false);
   const [publishBusy, setPublishBusy] = useState(false);
+  const [syncSourceMode, setSyncSourceMode] = useState<'phone' | 'spotify'>('phone');
+  const [phonePlaylistName, setPhonePlaylistName] = useState('Phone Playlist');
+  const [pickedFiles, setPickedFiles] = useState<PickedAudioFile[]>([]);
+  const [uploadBusy, setUploadBusy] = useState(false);
   const [serverPrep, setServerPrep] = useState<{ prepared: number; total: number; playlist_name: string } | null>(null);
   const [offlineProgress, setOfflineProgress] = useState<OfflineSyncProgress | null>(null);
   const socketRef = useRef<SocketHandle | null>(null);
@@ -44,6 +49,9 @@ export function RoomScreen({
   const offlineSyncRef = useRef<OfflineSyncHandle | null>(null);
   const preferencesRef = useRef(preferences);
   const lastPlaybackSeqRef = useRef(initialSnapshot.playback.seq);
+  const manifestVersionRef = useRef(initialSnapshot.manifest?.version ?? 0);
+  const uploadingLocalRef = useRef(false);
+  const seededManifestVersionRef = useRef(0);
   preferencesRef.current = preferences;
 
   const { channel, members, manifest, playback } = snapshot;
@@ -83,6 +91,7 @@ export function RoomScreen({
       offlineSyncRef.current?.cancel();
       socketRef.current?.close();
       playerSyncRef.current?.close();
+      cleanupPickedDeviceAudio();
     };
     // The connection is tied to the channel, auth token, and user ID so DJ handoffs never reconnect the socket.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -94,11 +103,22 @@ export function RoomScreen({
       const incoming = event as unknown as RoomSnapshot;
       lastPlaybackSeqRef.current = Math.max(lastPlaybackSeqRef.current, incoming.playback.seq);
       playerSyncRef.current?.setDjId(incoming.channel.dj_id);
-      void playerSyncRef.current?.applySnapshot(incoming.manifest, incoming.playback);
-      if (incoming.manifest) {
-        void sendSyncStatus(incoming.manifest);
-        triggerOfflineSync(incoming.manifest, incoming.playback.track_index);
-      }
+      const incomingVersion = incoming.manifest?.version ?? 0;
+      const versionChanged = incomingVersion > 0 && manifestVersionRef.current > 0 && incomingVersion !== manifestVersionRef.current;
+      manifestVersionRef.current = incomingVersion;
+      const syncIncomingManifest = async () => {
+        if (versionChanged && seededManifestVersionRef.current !== incomingVersion) {
+          await clearChannelCache(channel.code).catch(() => undefined);
+        }
+        await playerSyncRef.current?.applySnapshot(incoming.manifest, incoming.playback);
+        if (incoming.manifest) {
+          await sendSyncStatus(incoming.manifest);
+          if (seededManifestVersionRef.current !== incomingVersion) {
+            triggerOfflineSync(incoming.manifest, incoming.playback.track_index);
+          }
+        }
+      };
+      void syncIncomingManifest();
       setSnapshot(current => ({
         ...incoming,
         playback: incoming.playback.seq >= current.playback.seq ? incoming.playback : current.playback,
@@ -116,9 +136,23 @@ export function RoomScreen({
       setPublishBusy(false);
       setServerPrep(null);
       setSnapshot(current => ({ ...current, manifest: nextManifest }));
-      void playerSyncRef.current?.setManifest(nextManifest);
-      void sendSyncStatus(nextManifest);
-      triggerOfflineSync(nextManifest, 1, true);
+      const prevVersion = manifestVersionRef.current;
+      manifestVersionRef.current = nextManifest.version;
+      if (uploadingLocalRef.current) {
+        // Upload handler seeds Admin's local files directly before notifying readiness.
+        return;
+      }
+      const applyPublished = async () => {
+        if (prevVersion > 0 && prevVersion !== nextManifest.version && seededManifestVersionRef.current !== nextManifest.version) {
+          await clearChannelCache(channel.code).catch(() => undefined);
+        }
+        await playerSyncRef.current?.setManifest(nextManifest);
+        await sendSyncStatus(nextManifest);
+        if (seededManifestVersionRef.current !== nextManifest.version) {
+          triggerOfflineSync(nextManifest, 1, true);
+        }
+      };
+      void applyPublished();
       setMessage(`Syncing "${nextManifest.playlist_name}" (${nextManifest.tracks.length} tracks) locally…`);
     } else if (event.type === 'MEMBER_JOINED') {
       const userId = String(event.user_id || '');
@@ -208,6 +242,90 @@ export function RoomScreen({
     if (!preview) return;
     const allSelected = preview.tracks.length > 0 && selectedIndices.size === preview.tracks.length;
     setSelectedIndices(allSelected ? new Set() : new Set(preview.tracks.map(t => t.index)));
+  }
+
+  async function pickPhoneSongs() {
+    setError('');
+    try {
+      const picked = await pickAudioFilesFromDevice();
+      if (!picked.length) return;
+      setPickedFiles(current => {
+        const merged = [...current];
+        for (const item of picked) {
+          if (merged.length >= 50) break;
+          if (!merged.some(existing => existing.name === item.name && existing.size === item.size)) {
+            merged.push(item);
+          }
+        }
+        return merged;
+      });
+      setMessage(`Selected ${picked.length} song${picked.length === 1 ? '' : 's'} from your phone.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not pick audio files from this phone.');
+    }
+  }
+
+  function removePickedSong(indexToRemove: number) {
+    setPickedFiles(current => current.filter((_, idx) => idx !== indexToRemove));
+  }
+
+  async function uploadPickedToChannel() {
+    if (!pickedFiles.length) return;
+    setError('');
+    setMessage('');
+    setUploadBusy(true);
+    uploadingLocalRef.current = true;
+    offlineSyncRef.current?.cancel();
+    const filesSnapshot = [...pickedFiles];
+    const titles = filesSnapshot.map(file => cleanTrackTitle(file.name));
+    const formData = new FormData();
+    formData.append('playlist_name', phonePlaylistName.trim() || 'Phone Playlist');
+    formData.append('titles_json', JSON.stringify(titles));
+    for (const file of filesSnapshot) {
+      formData.append('files', {
+        uri: file.uri,
+        type: file.mimeType || 'audio/mpeg',
+        name: file.name,
+      } as unknown as Blob);
+    }
+
+    try {
+      const res = await apiRequest<{ manifest: Manifest }>(`/api/channels/${channel.code}/upload-tracks`, {
+        method: 'POST',
+        body: formData,
+      }, token);
+      const uploaded = res.manifest;
+      seededManifestVersionRef.current = uploaded.version;
+      manifestVersionRef.current = uploaded.version;
+      await clearChannelCache(channel.code).catch(() => undefined);
+      for (let i = 0; i < uploaded.tracks.length; i += 1) {
+        const track = uploaded.tracks[i];
+        const source = filesSnapshot[i];
+        if (track && source) {
+          await seedTrackFromLocalFile(channel.code, track.index, source.path, track.filename);
+        }
+      }
+      uploadingLocalRef.current = false;
+      setSnapshot(current => ({ ...current, manifest: uploaded }));
+      await playerSyncRef.current?.setManifest(uploaded);
+      await sendSyncStatus(uploaded);
+      setOfflineProgress({
+        manifestVersion: uploaded.version,
+        done: uploaded.tracks.length,
+        total: uploaded.tracks.length,
+        failedIndices: [],
+        activeTitle: '',
+        running: false,
+      });
+      setPickedFiles([]);
+      cleanupPickedDeviceAudio();
+      setMessage(`Uploaded "${uploaded.playlist_name}" (${uploaded.tracks.length} tracks). Riders are syncing automatically.`);
+    } catch (err) {
+      uploadingLocalRef.current = false;
+      setError(err instanceof Error ? err.message : 'Could not upload audio files to the channel.');
+    } finally {
+      setUploadBusy(false);
+    }
   }
 
   async function syncSelectedToChannel() {
@@ -376,62 +494,160 @@ export function RoomScreen({
         {isAdmin && (
           <Panel style={{ marginBottom: 14 }}>
             <Eyebrow>PLAYLIST SYNC</Eyebrow>
-            <Text style={{ color: colors.ink, fontSize: 20, fontWeight: '800' }}>Sync a Spotify playlist</Text>
-            <Text style={{ color: colors.muted, fontSize: 13, lineHeight: 19, marginTop: 6, marginBottom: 15 }}>Paste a Spotify playlist, album, or track link, pick what you want, and sync offline to all riders.</Text>
-            <Field label="Spotify link" value={sourceUrl} onChangeText={setSourceUrl} placeholder="Paste a playlist, album, or track link" keyboardType="url" />
-            <View style={{ marginTop: 13 }}><AppButton label="Fetch track list" onPress={fetchPlaylistMetadata} loading={fetchBusy} compact /></View>
-            {serverPrep && (
-              <Text style={{ color: colors.orange, fontSize: 12, fontWeight: '700', marginTop: 12 }}>
-                Preparing "{serverPrep.playlist_name}" on server ({serverPrep.prepared}/{serverPrep.total})…
-              </Text>
-            )}
-            {preview && (
-              <View style={{ marginTop: 16 }}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
-                  <View style={{ flex: 1, paddingRight: 8 }}>
-                    <Text style={{ color: colors.ink, fontSize: 15, fontWeight: '800' }}>{preview.playlist_name}</Text>
-                    <Text style={{ color: colors.muted, fontSize: 12, marginTop: 3 }}>{selectedIndices.size} of {preview.tracks.length} selected</Text>
-                  </View>
-                  <Text onPress={() => Linking.openURL(sourceUrl)} style={{ color: colors.sage, fontSize: 12, fontWeight: '800' }}>Open Spotify ↗</Text>
-                </View>
-                <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10 }}>
-                  <AppButton
-                    label={selectedIndices.size === preview.tracks.length ? 'Deselect All' : 'Select All'}
-                    variant="secondary"
-                    compact
-                    onPress={toggleAllTracks}
-                    disabled={publishBusy}
-                  />
+            <Text style={{ color: colors.ink, fontSize: 20, fontWeight: '800' }}>Share music with your crew</Text>
+            <Text style={{ color: colors.muted, fontSize: 13, lineHeight: 19, marginTop: 6, marginBottom: 14 }}>
+              Upload songs directly from your phone on Render, or paste a Spotify link when connected to a home PC server.
+            </Text>
+            <View style={{ flexDirection: 'row', padding: 4, borderRadius: 14, backgroundColor: colors.cardSubtle, marginBottom: 16 }}>
+              {([
+                { key: 'phone', label: 'From phone' },
+                { key: 'spotify', label: 'Spotify link' },
+              ] as const).map(tab => {
+                const active = syncSourceMode === tab.key;
+                return (
+                  <Text
+                    key={tab.key}
+                    onPress={() => { setSyncSourceMode(tab.key); setError(''); }}
+                    style={{
+                      flex: 1,
+                      textAlign: 'center',
+                      paddingVertical: 10,
+                      borderRadius: 11,
+                      fontSize: 13,
+                      fontWeight: '800',
+                      color: active ? colors.ink : colors.muted,
+                      backgroundColor: active ? colors.white : 'transparent',
+                      overflow: 'hidden',
+                    }}>
+                    {tab.label}
+                  </Text>
+                );
+              })}
+            </View>
+
+            {syncSourceMode === 'phone' ? (
+              <View>
+                <Field
+                  label="Playlist name"
+                  value={phonePlaylistName}
+                  onChangeText={setPhonePlaylistName}
+                  placeholder="Highway Mix"
+                  autoCapitalize="words"
+                />
+                <View style={{ flexDirection: 'row', gap: 8, marginTop: 13 }}>
                   <View style={{ flex: 1 }}>
                     <AppButton
-                      label={`Sync to Channel (${selectedIndices.size})`}
+                      label={pickedFiles.length ? '+ Add more songs' : 'Pick songs from phone'}
+                      variant="secondary"
                       compact
-                      onPress={syncSelectedToChannel}
-                      loading={publishBusy}
-                      disabled={selectedIndices.size === 0 || publishBusy}
+                      disabled={uploadBusy}
+                      onPress={pickPhoneSongs}
                     />
                   </View>
+                  {pickedFiles.length > 0 && (
+                    <AppButton
+                      label="Clear"
+                      variant="quiet"
+                      compact
+                      disabled={uploadBusy}
+                      onPress={() => { setPickedFiles([]); cleanupPickedDeviceAudio(); }}
+                    />
+                  )}
                 </View>
-                <ScrollView nestedScrollEnabled style={{ maxHeight: 280, borderTopWidth: 1, borderTopColor: colors.border }}>
-                  {preview.tracks.map((track: SpotifyTrackPreview) => {
-                    const checked = selectedIndices.has(track.index);
-                    return (
-                      <Pressable
-                        key={track.index}
-                        onPress={() => { if (!publishBusy) toggleTrackSelection(track.index); }}
-                        style={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 11, borderBottomWidth: 1, borderBottomColor: colors.border }}
-                      >
-                        <View style={{ width: 20, height: 20, borderRadius: 6, borderWidth: 1.5, borderColor: checked ? colors.orange : colors.muted, backgroundColor: checked ? colors.orange : 'transparent', alignItems: 'center', justifyContent: 'center' }}>
-                          {checked ? <Text style={{ color: colors.white, fontSize: 12, fontWeight: '900' }}>✓</Text> : null}
+
+                {pickedFiles.length > 0 && (
+                  <View style={{ marginTop: 14 }}>
+                    <Text style={{ color: colors.muted, fontSize: 12, fontWeight: '700', marginBottom: 8 }}>
+                      {pickedFiles.length} song{pickedFiles.length === 1 ? '' : 's'} ready · {formatFileSize(pickedFiles.reduce((sum, item) => sum + item.size, 0))}
+                    </Text>
+                    <ScrollView nestedScrollEnabled style={{ maxHeight: 240, borderTopWidth: 1, borderTopColor: colors.border }}>
+                      {pickedFiles.map((file, idx) => (
+                        <View
+                          key={`${file.name}-${file.size}-${idx}`}
+                          style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: colors.border }}>
+                          <Text numberOfLines={1} style={{ flex: 1, color: colors.ink, fontSize: 13, fontWeight: '600' }}>
+                            <Text style={{ color: colors.orange, fontWeight: '800' }}>{String(idx + 1).padStart(2, '0')}  </Text>
+                            {cleanTrackTitle(file.name)}
+                            <Text style={{ color: colors.muted, fontSize: 11 }}>{` · ${formatFileSize(file.size)}`}</Text>
+                          </Text>
+                          <Text
+                            onPress={() => { if (!uploadBusy) removePickedSong(idx); }}
+                            style={{ color: colors.muted, fontSize: 14, fontWeight: '800', paddingHorizontal: 8, paddingVertical: 2 }}>
+                            ✕
+                          </Text>
                         </View>
-                        <Text style={{ flex: 1, color: checked ? colors.ink : colors.muted, fontSize: 13, fontWeight: '600' }}>
-                          <Text style={{ color: colors.orange, fontWeight: '800' }}>{String(track.index).padStart(2, '0')}  </Text>
-                          {track.query}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </ScrollView>
+                      ))}
+                    </ScrollView>
+                    <View style={{ marginTop: 12 }}>
+                      <AppButton
+                        label={uploadBusy ? 'Uploading to channel…' : `Upload & Sync (${pickedFiles.length})`}
+                        compact
+                        loading={uploadBusy}
+                        disabled={uploadBusy}
+                        onPress={uploadPickedToChannel}
+                      />
+                    </View>
+                  </View>
+                )}
+              </View>
+            ) : (
+              <View>
+                <Field label="Spotify link" value={sourceUrl} onChangeText={setSourceUrl} placeholder="Paste a playlist, album, or track link" keyboardType="url" />
+                <View style={{ marginTop: 13 }}><AppButton label="Fetch track list" onPress={fetchPlaylistMetadata} loading={fetchBusy} compact /></View>
+                {serverPrep && (
+                  <Text style={{ color: colors.orange, fontSize: 12, fontWeight: '700', marginTop: 12 }}>
+                    Preparing "{serverPrep.playlist_name}" on server ({serverPrep.prepared}/{serverPrep.total})…
+                  </Text>
+                )}
+                {preview && (
+                  <View style={{ marginTop: 16 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+                      <View style={{ flex: 1, paddingRight: 8 }}>
+                        <Text style={{ color: colors.ink, fontSize: 15, fontWeight: '800' }}>{preview.playlist_name}</Text>
+                        <Text style={{ color: colors.muted, fontSize: 12, marginTop: 3 }}>{selectedIndices.size} of {preview.tracks.length} selected</Text>
+                      </View>
+                      <Text onPress={() => Linking.openURL(sourceUrl)} style={{ color: colors.sage, fontSize: 12, fontWeight: '800' }}>Open Spotify ↗</Text>
+                    </View>
+                    <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10 }}>
+                      <AppButton
+                        label={selectedIndices.size === preview.tracks.length ? 'Deselect All' : 'Select All'}
+                        variant="secondary"
+                        compact
+                        onPress={toggleAllTracks}
+                        disabled={publishBusy}
+                      />
+                      <View style={{ flex: 1 }}>
+                        <AppButton
+                          label={`Sync to Channel (${selectedIndices.size})`}
+                          compact
+                          onPress={syncSelectedToChannel}
+                          loading={publishBusy}
+                          disabled={selectedIndices.size === 0 || publishBusy}
+                        />
+                      </View>
+                    </View>
+                    <ScrollView nestedScrollEnabled style={{ maxHeight: 280, borderTopWidth: 1, borderTopColor: colors.border }}>
+                      {preview.tracks.map((track: SpotifyTrackPreview) => {
+                        const checked = selectedIndices.has(track.index);
+                        return (
+                          <Pressable
+                            key={track.index}
+                            onPress={() => { if (!publishBusy) toggleTrackSelection(track.index); }}
+                            style={{ flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 11, borderBottomWidth: 1, borderBottomColor: colors.border }}
+                          >
+                            <View style={{ width: 20, height: 20, borderRadius: 6, borderWidth: 1.5, borderColor: checked ? colors.orange : colors.muted, backgroundColor: checked ? colors.orange : 'transparent', alignItems: 'center', justifyContent: 'center' }}>
+                              {checked ? <Text style={{ color: colors.white, fontSize: 12, fontWeight: '900' }}>✓</Text> : null}
+                            </View>
+                            <Text style={{ flex: 1, color: checked ? colors.ink : colors.muted, fontSize: 13, fontWeight: '600' }}>
+                              <Text style={{ color: colors.orange, fontWeight: '800' }}>{String(track.index).padStart(2, '0')}  </Text>
+                              {track.query}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </ScrollView>
+                  </View>
+                )}
               </View>
             )}
           </Panel>

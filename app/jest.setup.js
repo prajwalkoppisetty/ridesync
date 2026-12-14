@@ -16,4 +16,5 @@ jest.mock('@dr.pogodin/react-native-fs', () => ({
   mkdir: jest.fn(async () => undefined),
   readDir: jest.fn(async () => []),
   unlink: jest.fn(async () => undefined),
+  copyFile: jest.fn(async () => undefined),
 }));
